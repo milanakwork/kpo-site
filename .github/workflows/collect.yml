@@ -1,0 +1,162 @@
+name: collect
+
+on:
+  schedule:
+    # Кожні 10 хв, але не о :00 / :30: тоді в GitHub пік, і запуски за розкладом губляться
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  collect:
+    if: vars.ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Код (закритий репозиторій, лише читання)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CODE_REPO }}
+          ref: main
+          ssh-key: ${{ secrets.CODE_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Дані (закритий репозиторій)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ref: data
+          path: data
+          ssh-key: ${{ secrets.DATA_KEY }}
+      - name: Підпис для збережень
+        run: |
+          git -C data config user.name  "kpo-collector"
+          git -C data config user.email "actions@users.noreply.github.com"
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: .fit-cache
+          key: fit-${{ github.run_id }}
+          restore-keys: fit-
+
+      - name: Зібрати й скласти сайт
+        run: |
+          before=$(sha256sum .fit-cache/fits.json.gz 2>/dev/null || true)
+          rc=0; bash scripts/run_collect.sh || rc=$?
+          [ "$before" = "$(sha256sum .fit-cache/fits.json.gz 2>/dev/null || true)" ] || echo "FIT_NEW=1" >> "$GITHUB_ENV"
+          exit $rc
+        env:
+          FIT_CACHE: .fit-cache/fits.json.gz
+          ADDRESS_API: ${{ vars.ADDRESS_API }}
+
+      - uses: actions/cache/save@v4
+        if: always() && env.FIT_NEW == '1'
+        continue-on-error: true
+        with:
+          path: .fit-cache
+          key: fit-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Зберегти дані
+        if: always()
+        run: |
+          cd data
+          git add -A
+          if git diff --cached --quiet; then
+            echo "нових даних немає"
+          else
+            git commit -q -m "data: $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push origin HEAD:data
+          fi
+
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: _site
+
+  deploy:
+    needs: collect
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  # Перевірка опублікованого сайту: інваріанти чисел, свіжість, файли
+  verify:
+    needs: deploy
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Код (закритий репозиторій, лише читання)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CODE_REPO }}
+          ref: main
+          ssh-key: ${{ secrets.CODE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Перевірити живий сайт
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          sleep 45   # Pages розносить нову версію ~30–60 с
+          python -m src.check_live || (sleep 60 && python -m src.check_live)
+
+  # Наступний запуск через 10 (з 20:00 до 23:00 — 5) хв від старту цього — навіть якщо збір чи публікація впали
+  next:
+    needs: [collect, deploy]
+    if: always() && vars.ENABLED == '1' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # GitHub вимикає розклад у репозиторії, де 60 днів не було комітів. Раз на місяць лишаємо слід.
+      - uses: actions/checkout@v4
+      - name: Щомісячна позначка
+        continue-on-error: true
+        run: |
+          if [ $(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 )) -ge 30 ]; then
+            date -u +%Y-%m-%d > last-active.txt
+            git config user.name "kpo-collector"; git config user.email "actions@users.noreply.github.com"
+            git add last-active.txt; git commit -q -m "active"; git push -q
+          fi
+      - name: Дочекатися 10 (увечері 5) хв від старту і запустити наступний збір
+        run: |
+          started=$(gh run view "$GITHUB_RUN_ID" --json createdAt -q .createdAt)
+          h=$(TZ=Europe/Kyiv date -d "$started" +%-H)
+          step=600; if [ "$h" -ge 20 ] && [ "$h" -lt 23 ]; then step=300; fi
+          wait=$(( $(date -d "$started" +%s) + step - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then echo "чекаю ${wait} с"; sleep "$wait"; fi
+          # Захист від двох паралельних ланцюжків: якщо інший запуск уже стоїть
+          # у черзі чи йде (наприклад, від cron) — він і продовжить ланцюжок.
+          others=$(gh run list -w collect.yml -L 20 --json databaseId,status \
+            -q "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and (.status == \"queued\" or .status == \"in_progress\" or .status == \"waiting\" or .status == \"pending\" or .status == \"requested\"))] | length")
+          if [ "$others" -gt 0 ]; then echo "інший запуск уже є ($others) — наступний не ставлю"; exit 0; fi
+          gh workflow run collect.yml --ref main
+          echo "наступний збір поставлено"

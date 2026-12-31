@@ -1,0 +1,80 @@
+name: bot
+
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  bot:
+    if: vars.ENABLED == '1' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      SITE_URL: ${{ vars.SITE_URL }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Код (закритий репозиторій, лише читання)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CODE_REPO }}
+          ref: main
+          ssh-key: ${{ secrets.CODE_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Дані (закритий репозиторій)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ref: data
+          path: data
+          ssh-key: ${{ secrets.DATA_KEY }}
+      - name: Стан бота (зашифрований)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ref: bot-state
+          path: state
+          ssh-key: ${{ secrets.DATA_KEY }}
+      - name: Підпис для збережень
+        run: |
+          git -C state config user.name  "kpo-bot"
+          git -C state config user.email "actions@users.noreply.github.com"
+
+      - name: Бот (~9 хв)
+        run: python -m src.bot.live --minutes 9 --state state/state.enc
+
+      - name: Зберегти стан
+        if: always()
+        run: |
+          cd state
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -q -m "bot: $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push origin HEAD:bot-state
+          fi
+
+      - name: Наступний запуск
+        if: always() && vars.ENABLED == '1'
+        run: |
+          others=$(gh run list -w bot.yml -L 10 --json databaseId,status \
+            -q "[.[] | select(.databaseId != ${GITHUB_RUN_ID} and (.status == \"queued\" or .status == \"in_progress\" or .status == \"waiting\" or .status == \"pending\" or .status == \"requested\"))] | length")
+          if [ "$others" -gt 0 ]; then echo "інший запуск уже є — наступний не ставлю"; exit 0; fi
+          gh workflow run bot.yml --ref main
