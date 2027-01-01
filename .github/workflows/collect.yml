@@ -64,6 +64,7 @@ jobs:
           FIT_CACHE: .fit-cache/fits.json.gz
           ADDRESS_API: ${{ vars.ADDRESS_API }}
           PUSH_PUBLIC_KEY: ${{ vars.PUSH_PUBLIC_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
       - uses: actions/cache/save@v4
         if: always() && env.FIT_NEW == '1'
